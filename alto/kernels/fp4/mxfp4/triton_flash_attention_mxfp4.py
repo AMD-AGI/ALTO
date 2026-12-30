@@ -1604,6 +1604,7 @@ def _attn_bwd(
     DK,
     DV,
     LSE,
+    DLSE,
     bias,
     alibi_slopes,
     stride_qz,
@@ -1688,6 +1689,7 @@ def _attn_bwd(
     USE_SR: tl.constexpr,
     WINDOW_LEFT: tl.constexpr,
     WINDOW_RIGHT: tl.constexpr,
+    HAS_DLSE: tl.constexpr,
 ):
     start_n = tl.program_id(0) * BLOCK_N
     off_h_k = tl.program_id(1)
@@ -1728,6 +1730,8 @@ def _attn_bwd(
         do_base = DO + off_z * stride_doz + off_h_q * stride_doh + q_start * stride_dom
         o_base = Out + off_z * stride_oz + off_h_q * stride_oh + q_start * stride_om
         lse_base = LSE + off_z * stride_lse_z + off_h_q * stride_lse_h + q_start * stride_lse_m
+        # DLSE shares the LSE layout and strides.
+        dlse_base = DLSE + off_z * stride_lse_z + off_h_q * stride_lse_h + q_start * stride_lse_m
         if USE_BIAS:
             bias_base = bias + off_z * stride_bz + off_h_q * stride_bh
         if USE_ALIBI:
@@ -1773,6 +1777,11 @@ def _attn_bwd(
             row_mask = offs_m < seqlen_q
             lse = tl.load(lse_base + offs_m * stride_lse_m, mask=row_mask, other=0.0)
             row_delta = tl.sum(o * do_deq, 1)
+            if HAS_DLSE:
+                # d lse_i / d s_ij = p_ij, so the LSE gradient adds p * dlse to dS.
+                # That is ds = p * (dp - (delta - dlse)). dV does not depend on it.
+                dlse = tl.load(dlse_base + offs_m * stride_lse_m, mask=row_mask, other=0.0).to(tl.float32)
+                row_delta = row_delta - dlse
             if USE_BIAS:
                 bias_tile = tl.load(
                     bias_base + offs_m[:, None] * stride_bm + offs_n[None, :] * stride_bn,
@@ -1852,11 +1861,27 @@ def attention_mxfp4_backward(
     window_right: int,
     use_uos: bool = False,
     use_sr_grad: bool = False,
+    grad_lse: torch.Tensor | None = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """MXFP4 attention backward.
+
+    ``grad_lse`` is the upstream gradient of the returned ``softmax_lse``.
+    Since ``d lse_i / d s_ij = p_ij``, it adds ``p * dlse`` to ``ds``, which is
+    the same as using ``delta - dlse`` in ``ds = p * (dp - delta)``. ``None``
+    means the LSE was not used.
+    """
     _reject_nonzero_dropout(dropout_p)
     cu_seqlens_q = _as_int32_cu_seqlens(cu_seqlens_q)
     cu_seqlens_k = _as_int32_cu_seqlens(cu_seqlens_k)
     is_varlen = layout == "thd"
+    has_dlse = grad_lse is not None
+    if has_dlse:
+        # Copy into the LSE layout so the kernel reuses the LSE strides. This
+        # also materializes expanded or non-contiguous upstream gradients.
+        dlse = torch.empty_like(softmax_lse, dtype=torch.float32).copy_(grad_lse)
+        assert dlse.stride() == softmax_lse.stride()
+    else:
+        dlse = softmax_lse  # placeholder, not read when HAS_DLSE is False
     batch, nheads_q, nheads_k, head_size_qk, head_size_v, _, _ = get_shape_from_layout(
         q, k, v, layout, cu_seqlens_q, cu_seqlens_k, max_seqlens_q, max_seqlens_k)
     dq = _unpacked_zeros(q, head_size_qk)
@@ -1951,6 +1976,7 @@ def attention_mxfp4_backward(
         USE_SR=use_sr_grad,
         WINDOW_LEFT=window_left,
         WINDOW_RIGHT=window_right,
+        HAS_DLSE=has_dlse,
         num_warps=4,
         num_stages=1,
     )
@@ -1968,6 +1994,7 @@ def attention_mxfp4_backward(
         dk,
         dv,
         softmax_lse,
+        dlse,
         bias,
         alibi_slopes,
         stride_oz=o_strides[0],
@@ -2292,12 +2319,15 @@ class _triton_attention_mxfp4(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output, grad_lse, grad_scores):
-        # Match torch.nn.attention.varlen._backward: grad_lse is supplied because
-        # LSE is an output, and the flash backward does not consume it.
-        del grad_lse, grad_scores
-        if grad_output is None or not any(ctx.needs_input_grad[:3]):
+        # The returned LSE is differentiable (e.g. GPT-OSS attention sinks rescale
+        # the output with it), so grad_lse is folded into dS in the kernel.
+        # exp_scores is a debug output and carries no gradient.
+        del grad_scores
+        if (grad_output is None and grad_lse is None) or not any(ctx.needs_input_grad[:3]):
             return (None,) * 20
         q, k, v, output, softmax_lse, alibi_slopes, bias, q_scale, k_scale, v_scale = ctx.saved_tensors
+        if grad_output is None:
+            grad_output = torch.zeros_like(output)
         dq, dk, dv = attention_mxfp4_backward(
             grad_output,
             output,
@@ -2323,6 +2353,7 @@ class _triton_attention_mxfp4(torch.autograd.Function):
             ctx.window_right,
             use_uos=ctx.use_uos,
             use_sr_grad=ctx.use_sr_grad,
+            grad_lse=grad_lse,
         )
         if ctx.qk_hadamard is not None:
             dq = ctx.qk_hadamard(dq, inverse=True)

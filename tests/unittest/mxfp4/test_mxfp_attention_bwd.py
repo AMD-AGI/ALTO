@@ -5,7 +5,7 @@
 import pytest
 import torch
 
-from alto.kernels.fp4.mxfp4.mxfp_quantization import convert_from_mxfp4, convert_to_mxfp4
+from alto.kernels.fp4.mxfp4.mxfp_quantization import convert_from_mxfp4, convert_to_mxfp4, is_cdna4
 from alto.kernels.fp4.mxfp4.triton_flash_attention_mxfp4 import (
     _triton_attention_mxfp4,
     triton_attention_mxfp4,
@@ -155,6 +155,92 @@ def test_sliding_window_matches_dequantized_probability():
         for actual, target in zip((q.grad, k.grad, v.grad), expected):
             assert torch.isfinite(actual).all()
             assert _cosine(actual, target) > 0.999
+
+
+# On CDNA4 the backward quantizes dS to FP4 before dQ/dK (tl.dot_scaled); the
+# fp32 reference does not, which bounds the cosine near 0.99.
+_LSE_GRAD_COS_MIN = 0.985 if is_cdna4() else 0.999
+
+
+def _expected_grads(output, lse, grad_output, grad_lse, scores, qh, kh, vh, scale, hadamard, group=1):
+    """dS = P * (dP - delta + dlse), the analytic gradient through both O and LSE."""
+    finite = torch.isfinite(scores)
+    probability = torch.where(finite, torch.exp(scores - lse.detach().unsqueeze(-1)), torch.zeros_like(scores))
+    grad_deq = _qdq(grad_output.float(), False)
+    d_probability = torch.matmul(grad_deq, vh.repeat_interleave(group, dim=1).transpose(-1, -2))
+    delta = (output.detach().float() * grad_deq).sum(dim=-1, keepdim=True)
+    d_scores = probability * (d_probability - delta + grad_lse.unsqueeze(-1)) * scale
+    dq = hadamard(torch.matmul(d_scores, kh.repeat_interleave(group, dim=1)), inverse=True)
+    dk = torch.matmul(d_scores.transpose(-1, -2), qh)
+    dv = torch.matmul(probability.transpose(-1, -2), grad_deq)
+    if group > 1:
+        b, h, s, d = dk.shape
+        dk = dk.reshape(b, h // group, group, s, d).sum(2)
+        dv = dv.reshape(b, h // group, group, s, dv.shape[-1]).sum(2)
+    return dq, hadamard(dk, inverse=True), dv
+
+
+def test_lse_only_gradient_reaches_q_and_k():
+    """A loss on the LSE alone must produce dQ/dK, and no dV."""
+    torch.manual_seed(0)
+    batch, seqlen, heads, dim = 1, 128, 2, 128
+    q = torch.randn(batch, heads, seqlen, dim, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(batch, heads, seqlen, dim, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    v = torch.randn(batch, heads, seqlen, dim, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    scale = dim**-0.5
+    output, lse, _ = triton_attention_mxfp4(
+        q, k, v, None, None, scale, 0.0, 0, 0, seqlen, seqlen, True, False, True, "bhsd")
+    hadamard = _triton_attention_mxfp4.last_qk_hadamard
+    _, scores, qh, kh, vh = _online_reference(q.detach(), k.detach(), v.detach(), scale, True, hadamard)
+    grad_lse = torch.randn_like(lse)
+    (lse * grad_lse).sum().backward()
+
+    assert torch.count_nonzero(v.grad) == 0
+    expected = _expected_grads(
+        output, lse, torch.zeros_like(output), grad_lse, scores, qh, kh, vh, scale, hadamard)
+    for actual, target in zip((q.grad, k.grad), expected[:2]):
+        assert torch.isfinite(actual).all()
+        assert torch.count_nonzero(actual) > 0
+        assert _cosine(actual, target) > _LSE_GRAD_COS_MIN
+
+
+@pytest.mark.parametrize("causal, window, heads_q, heads_k", [
+    (True, (-1, -1), 2, 2),
+    (True, (32, 0), 4, 2),
+    (False, (40, 16), 2, 2),
+])
+def test_output_and_lse_gradient_matches_reference(causal, window, heads_q, heads_k):
+    torch.manual_seed(0)
+    batch, seqlen, dim = 1, 128, 128
+    group = heads_q // heads_k
+    q = torch.randn(batch, heads_q, seqlen, dim, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(batch, heads_k, seqlen, dim, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    v = torch.randn(batch, heads_k, seqlen, dim, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    scale = dim**-0.5
+    output, lse, _ = triton_attention_mxfp4(
+        q, k, v, None, None, scale, 0.0, 0, 0, seqlen, seqlen, causal, False, True, "bhsd", window_size=window)
+    hadamard = _triton_attention_mxfp4.last_qk_hadamard
+    qh = _qdq(hadamard(q.detach()), True)
+    kh = _qdq(hadamard(k.detach()), True)
+    vh = _qdq(v.detach(), True)
+    scores = torch.matmul(qh, kh.repeat_interleave(group, dim=1).transpose(-1, -2)) * scale
+    if causal:
+        index = torch.arange(seqlen, device="cuda")
+        scores = scores.masked_fill(index[:, None] < index[None, :], float("-inf"))
+    scores = _apply_window(scores, window[0], window[1])
+
+    grad_output = torch.randn_like(output)
+    grad_lse = torch.randn_like(lse)
+    torch.autograd.backward((output, lse), (grad_output, grad_lse))
+    expected = _expected_grads(output, lse, grad_output, grad_lse, scores, qh, kh, vh, scale, hadamard, group)
+    without_lse = _expected_grads(
+        output, lse, grad_output, torch.zeros_like(grad_lse), scores, qh, kh, vh, scale, hadamard, group)
+    for actual, target in zip((q.grad, k.grad, v.grad), expected):
+        assert torch.isfinite(actual).all()
+        assert _cosine(actual, target) > _LSE_GRAD_COS_MIN
+    # A backward that drops dlse tracks the reference without the LSE term.
+    for actual, target, dropped in zip((q.grad, k.grad), expected[:2], without_lse[:2]):
+        assert _cosine(actual, target) > _cosine(actual, dropped) + 0.002
 
 
 def test_nonzero_dropout_is_rejected():
